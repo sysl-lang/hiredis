@@ -93,6 +93,11 @@ sudo apt install libhiredis-dev   # Debian / Ubuntu
 sudo pacman -S hiredis            # Arch
 ```
 
+**Verified against hiredis 1.3.0 and 1.4.1.** The two agree on every layout this binding shares with
+them — `redisReadTask` is 48 bytes with the same field offsets, the callback table is seven pointers
+— which is what the assertions in the suite check rather than assume, so a release that reordered
+something would fail a test instead of corrupting a parse.
+
 **Nothing is vendored, and that was a decision rather than a default.** Eight other packages in this
 org carry their C, and dropping the install step is worth something — but the reason those are
 vendored does not apply here. miniz is carried so it can run on a microcontroller; hiredis cannot.
