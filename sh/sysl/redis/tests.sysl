@@ -1,0 +1,338 @@
+// What the reader claims, checked against RESP as the protocol defines it.
+//
+// **Every test but the last group runs with no server, no socket and no port**, which is the whole
+// benefit of binding the reader tier rather than `redisContext`: the bytes are written out longhand
+// here, so a reply that could only be produced by a particular Redis version is still testable, and
+// the suite has nothing to wait for.
+//
+// The wire forms are from the RESP specification rather than captured from a server — a captured
+// byte string proves this agrees with whatever produced it, and a written one proves it agrees with
+// the protocol.
+
+module sh.sysl.redis
+@tests
+
+import sh.sysl.redis.c
+import sysl.harness.*
+import sysl.buf.{Buf, buf}
+
+// `Buf.view()` answers a `[]byte` and a literal's `.bytes` is a `[]const byte`; the two are different
+// types and deliberately so, and a parameter is where they meet.
+private same(got: []const u8, want: []const u8, what: string = "bytes differ") =
+    assert_eq(got, want, what)
+
+// Feed a whole wire form and hand the one reply it holds to `check`.
+//
+// **It takes a closure rather than returning the `Reply`**, because a `Reply` borrows its reader and
+// a helper that returned one would hand back a view of a reader that had just been dropped. Written
+// the obvious way first, and every test using it failed while the tests holding their own reader
+// passed — which is what the borrow rule in `redis.sysl` means in practice.
+private with_reply(wire: string, check: Reply -> unit)
+    var r = reader().unwrap()
+
+    r.feed(wire.bytes).unwrap()
+
+    check(r.next().unwrap().unwrap())
+
+// -- RESP2 ------------------------------------------------------------------------------------------
+
+@test("the five RESP2 types read as themselves")
+resp2_types()
+    var r = reader().unwrap()
+
+    r.feed("+OK\r\n".bytes).unwrap()
+    val status = r.next().unwrap().unwrap()
+    assert(status.kind() == Kind.Status)
+    assert_eq(status.text(), "OK")
+
+    var r2 = reader().unwrap()
+    r2.feed("-ERR unknown command\r\n".bytes).unwrap()
+    val failure = r2.next().unwrap().unwrap()
+    assert(failure.kind() == Kind.Failure)
+    assert(failure.is_failure())
+    assert_eq(failure.text(), "ERR unknown command")
+
+    var r3 = reader().unwrap()
+    r3.feed(":9007199254740993\r\n".bytes).unwrap()
+    val n = r3.next().unwrap().unwrap()
+    assert(n.kind() == Kind.Integer)
+    assert_eq(n.integer(), 9007199254740993)
+
+    var r4 = reader().unwrap()
+    r4.feed("$5\r\nhello\r\n".bytes).unwrap()
+    val bulk = r4.next().unwrap().unwrap()
+    assert(bulk.kind() == Kind.Text)
+    assert_eq(bulk.text(), "hello")
+
+    var r5 = reader().unwrap()
+    r5.feed("$-1\r\n".bytes).unwrap()
+    val nil_reply = r5.next().unwrap().unwrap()
+    assert(nil_reply.is_nil())
+end resp2_types
+
+// **A nil is not an empty string**, and telling them apart is what makes `GET` answerable at all: one
+// means the key is absent and the other means it holds "".
+@test("a nil bulk and an empty bulk are different replies")
+nil_is_not_empty()
+    with_reply("$-1\r\n", (absent) -> assert(absent.is_nil()))
+
+    with_reply("$0\r\n\r\n", (empty) ->
+        assert(!empty.is_nil())
+        assert(empty.kind() == Kind.Text)
+        assert_eq(empty.bytes().len, 0))
+end nil_is_not_empty
+
+// **A bulk string is counted, not delimited**, so it may hold anything — including the CRLF that ends
+// every other part of the protocol. A reader that scanned for a terminator would stop in the middle
+// of this one.
+@test("a bulk string may contain CRLF, a NUL and any other byte")
+bulk_strings_are_binary()
+    // Written as bytes rather than as a string, because a NUL in the middle is the case being made.
+    var wire: Buf[u8] = buf()
+
+    wire.extend("$11\r\n".bytes)
+    wire.extend([97, 13, 10, 98, 0, 99, 13, 10, 100, 13, 10, 101])
+    wire.extend("\r\n".bytes)
+
+    var r = reader().unwrap()
+    r.feed(wire.view()).unwrap()
+
+    val reply = r.next().unwrap().unwrap()
+
+    assert_eq(reply.bytes().len, 11)
+    assert_eq(reply.bytes()[1], 13)
+    assert_eq(reply.bytes()[2], 10)
+    assert_eq(reply.bytes()[4], 0)
+end bulk_strings_are_binary
+
+@test("an array holds its elements in order, and may be empty or nested")
+arrays()
+    with_reply("*3\r\n:1\r\n$3\r\nabc\r\n:3\r\n", (three) ->
+        assert(three.kind() == Kind.Array)
+        assert_eq(three.len(), 3)
+        assert_eq(three.at(0).integer(), 1)
+        assert_eq(three.at(1).text(), "abc")
+        assert_eq(three.at(2).integer(), 3))
+
+    with_reply("*0\r\n", (empty) -> assert_eq(empty.len(), 0))
+
+    with_reply("*2\r\n*2\r\n:1\r\n:2\r\n*1\r\n$1\r\nx\r\n", (nested) ->
+        assert_eq(nested.len(), 2)
+        assert_eq(nested.at(0).len(), 2)
+        assert_eq(nested.at(0).at(1).integer(), 2)
+        assert_eq(nested.at(1).at(0).text(), "x"))
+end arrays
+
+// A null array is RESP2's answer to a timed-out `BLPOP`, and is not an empty one.
+@test("a null array is nil rather than an array of nothing")
+null_array()
+    with_reply("*-1\r\n", (r) -> assert(r.is_nil()))
+    with_reply("*0\r\n", (r) -> assert(r.kind() == Kind.Array))
+
+// -- RESP3 ------------------------------------------------------------------------------------------
+
+// Everything below needs `HELLO 3` on a real connection, and needs nothing here — the reader handles
+// all of it, which is why this package does not have a RESP2-only caveat in its README.
+@test("the RESP3 scalar types read as themselves")
+resp3_scalars()
+    with_reply(",3.25\r\n", (d) ->
+        assert(d.kind() == Kind.Double)
+        assert(d.number() > 3.24 && d.number() < 3.26))
+
+    with_reply("#t\r\n", (b) ->
+        assert(b.boolean())
+        assert(b.kind() == Kind.Boolean))
+
+    with_reply("#f\r\n", (b) -> assert(!b.boolean()))
+
+    with_reply("_\r\n", (n) -> assert(n.is_nil()))
+
+    with_reply("(3492890328409238509324850943850943825024385\r\n", (big) ->
+        assert(big.kind() == Kind.BigNumber)
+        assert_eq(big.text(), "3492890328409238509324850943850943825024385"))
+
+    with_reply("=15\r\ntxt:Some string\r\n", (verb) ->
+        assert(verb.kind() == Kind.Verbatim)
+        assert_eq(verb.text(), "txt:Some string"))
+end resp3_scalars
+
+// **A map's children alternate key and value**, so `len()` is twice the pair count. That is hiredis's
+// shape rather than a choice here, and it is worth pinning: a caller stepping by one would read a
+// value as a key.
+@test("a map is a flat run of alternating keys and values")
+resp3_map()
+    with_reply("%2\r\n$5\r\nfirst\r\n:1\r\n$6\r\nsecond\r\n:2\r\n", (m) ->
+        assert(m.kind() == Kind.Map)
+        assert_eq(m.len(), 4)
+        assert_eq(m.at(0).text(), "first")
+        assert_eq(m.at(1).integer(), 1)
+        assert_eq(m.at(2).text(), "second")
+        assert_eq(m.at(3).integer(), 2))
+end resp3_map
+
+@test("a set is its own kind rather than an array")
+resp3_set()
+    with_reply("~3\r\n$3\r\none\r\n$3\r\ntwo\r\n:3\r\n", (s) ->
+        assert(s.kind() == Kind.Set)
+        assert_eq(s.len(), 3)
+        assert_eq(s.at(0).text(), "one"))
+
+// **A push arrives between replies to your own commands**, so a client that subscribed and then sent
+// a command has to look at the kind. This is what makes pub/sub reachable at all.
+@test("a push message is a kind, so it can be told from a reply you asked for")
+resp3_push()
+    var r = reader().unwrap()
+
+    r.feed("*1\r\n:1\r\n>3\r\n$7\r\nmessage\r\n$5\r\nnews.\r\n$5\r\nhello\r\n+OK\r\n".bytes).unwrap()
+
+    val mine = r.next().unwrap().unwrap()
+    assert(mine.kind() == Kind.Array)
+
+    val push = r.next().unwrap().unwrap()
+    assert(push.kind() == Kind.Push)
+    assert_eq(push.len(), 3)
+    assert_eq(push.at(0).text(), "message")
+    assert_eq(push.at(1).text(), "news.")
+    assert_eq(push.at(2).text(), "hello")
+
+    assert(r.next().unwrap().unwrap().kind() == Kind.Status)
+end resp3_push
+
+// -- The wire is the program's, which is what these are about -----------------------------------------
+
+// **`None` is the ordinary answer**, not a failure: a reply split across two packets produces it once
+// and then the reply. A client that treated it as an error would break on any reply larger than the
+// path's MTU.
+@test("a reply split across packets arrives once it is whole, one byte at a time")
+partial_replies_are_not_errors()
+    var r = reader().unwrap()
+
+    val wire = "*2\r\n$5\r\nhello\r\n$5\r\nworld\r\n".bytes
+
+    for i in 0..<wire.len - 1
+        r.feed(wire[i..<i + 1]).unwrap()
+
+        assert(r.next().unwrap().is_none(),
+            "no reply can be complete before its last byte")
+
+    r.feed(wire[wire.len - 1..]).unwrap()
+
+    val reply = r.next().unwrap().unwrap()
+
+    assert_eq(reply.len(), 2)
+    assert_eq(reply.at(0).text(), "hello")
+    assert_eq(reply.at(1).text(), "world")
+end partial_replies_are_not_errors
+
+// Several replies in one packet is what pipelining produces, and the reader has to hand them over one
+// at a time without another feed.
+@test("several replies in one packet come out one at a time")
+pipelined_replies()
+    var r = reader().unwrap()
+
+    r.feed("+ONE\r\n+TWO\r\n:3\r\n$4\r\nfour\r\n".bytes).unwrap()
+
+    assert_eq(r.next().unwrap().unwrap().text(), "ONE")
+    assert_eq(r.next().unwrap().unwrap().text(), "TWO")
+    assert_eq(r.next().unwrap().unwrap().integer(), 3)
+    assert_eq(r.next().unwrap().unwrap().text(), "four")
+    assert(r.next().unwrap().is_none())
+end pipelined_replies
+
+@test("an empty feed is not an end of stream")
+an_empty_feed_does_nothing()
+    var r = reader().unwrap()
+
+    r.feed([]).unwrap()
+
+    assert(r.next().unwrap().is_none())
+
+    r.feed("+OK\r\n".bytes).unwrap()
+
+    assert_eq(r.next().unwrap().unwrap().text(), "OK")
+end an_empty_feed_does_nothing
+
+// -- Refusing what is not RESP ------------------------------------------------------------------------
+
+// **A protocol error is not a short read**, and a client acts differently on each: one is worth
+// waiting for more bytes, the other means the connection is unusable and must be dropped.
+@test("bytes that are not RESP are a protocol error carrying hiredis's own sentence")
+protocol_errors()
+    var r = reader().unwrap()
+
+    r.feed("*x\r\n".bytes).unwrap()
+
+    r.next() match
+        Err(Protocol(why)) -> assert(why.len > 0, "hiredis's message should reach the caller")
+        Err(e) -> assert(false, "wanted Protocol")
+        Ok(o) -> assert(false, "'*x' is not a length")
+
+    var r2 = reader().unwrap()
+    r2.feed("!\r\n".bytes).unwrap()
+    assert(r2.next().is_err(), "'!' is not a reply type byte")
+end protocol_errors
+
+// -- The layouts C and sysl each believe in --------------------------------------------------------
+
+// A callback is handed a `redisReadTask` by address, so a field this side has in the wrong place
+// would read the wrong bytes and still parse plausibly. C's own `sizeof` and `offsetof` are what say
+// they agree.
+@test("the structs shared with hiredis are the size and shape C says")
+struct_layouts_agree()
+    assert_eq(sizeof(c.ReadTask), c.READ_TASK_SIZE)
+    assert_eq(sizeof(c.ReplyFunctions), c.FUNCTIONS_SIZE)
+
+    assert_eq(offsetof(c.ReadTask, obj), c.TASK_OBJ)
+    assert_eq(offsetof(c.ReadTask, parent), c.TASK_PARENT)
+    assert_eq(offsetof(c.ReadTask, privdata), c.TASK_PRIVDATA)
+
+    // The seven callbacks are seven pointers and nothing else; an upstream that added an eighth would
+    // leave ours uninitialised, which is llhttp's lesson.
+    assert_eq(c.FUNCTIONS_SIZE, 7 * sizeof(usize))
+end struct_layouts_agree
+
+// -- Commands ----------------------------------------------------------------------------------------
+
+// The wire form is from the RESP specification's own worked example.
+@test("a command is the array of bulk strings the specification shows")
+commands_are_the_specifications_form()
+    same(command_of(["LLEN", "mylist"]).view(),
+        "*2\r\n$4\r\nLLEN\r\n$6\r\nmylist\r\n".bytes)
+
+    same(command_of(["SET", "k", "v"]).view(),
+        "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n".bytes)
+
+    same(command_of(["PING"]).view(),
+        "*1\r\n$4\r\nPING\r\n".bytes)
+end commands_are_the_specifications_form
+
+// **This is the injection test.** Every argument is length-prefixed, so a value holding CRLF and what
+// looks like a whole command is still one argument — there is nothing to escape and no format string
+// to get wrong, which is why `redisFormatCommand` is not bound.
+@test("an argument that looks like a command is still one argument")
+arguments_cannot_become_commands()
+    val hostile = "v\r\n*1\r\n$8\r\nFLUSHALL\r\n"
+
+    val wire = command_of(["SET", "k", hostile])
+
+    same(wire.view(), ("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$" +
+        "21" + "\r\n" + hostile + "\r\n").bytes)
+
+    // And it survives a round trip through the reader as one value.
+    var r = reader().unwrap()
+    r.feed(("$21\r\n" + hostile + "\r\n").bytes).unwrap()
+
+    val back = r.next().unwrap().unwrap()
+
+    assert_eq(back.text(), hostile)
+    assert(r.next().unwrap().is_none(), "there is no second command in there")
+end arguments_cannot_become_commands
+
+@test("a command may carry arbitrary bytes")
+commands_take_bytes()
+    val value: []const u8 = [0, 13, 10, 255, 65]
+
+    val wire = command(["SET".bytes, "k".bytes, value])
+
+    same(wire.view()[wire.len() - 7..], [0, 13, 10, 255, 65, 13, 10])
+end commands_take_bytes

@@ -1,0 +1,453 @@
+// Redis for sysl — the RESP reader, and the commands to feed it.
+//
+// **This package has no socket in it**, and that is the whole design. hiredis separates parsing from
+// transport, so a `Reader` is fed bytes from wherever they came and answers replies; the connection
+// stays the program's. That means the same reader serves a plain TCP socket, a TLS `Stream` from
+// `sh.sysl.openssl`, a `libuv` read callback, or a test with no network at all.
+//
+//     var r = reader()?
+//
+//     r.feed(bytes_from_the_socket)?
+//
+//     r.next()? match
+//         Some(reply) -> …            // a whole reply arrived
+//         None -> ()                  // more bytes needed; this is the ordinary case
+//
+// ## A reply is an index, not a pointer
+//
+// hiredis is generic over the reply object: `redisReaderCreateWithFunctions` takes seven callbacks,
+// and the `redisReply` struct everybody knows is merely the default set. **This package supplies its
+// own**, which is why there is no `freeReplyObject` here and nothing to own: every node goes into a
+// `Buf` on the `Reader`, and a `Reply` is an index into it.
+//
+// What that buys is that the lifetime question never arises. A reply is valid until the next `next()`
+// on the same reader, which is when the arena is cleared — the same rule hiredis's own callers live
+// under, enforced by a `Buf` that is reused rather than by a free somebody has to remember.
+//
+// ## RESP3 comes with the tier
+//
+// The reader handles doubles, booleans, maps, sets, pushes, verbatim strings, big numbers and
+// attributes, so `HELLO 3` works and a push message is a `Kind.Push` rather than a surprise. Nothing
+// extra was needed for it.
+
+module sh.sysl.redis
+
+import sh.sysl.redis.c
+import sysl.slices.as_ptr
+import sysl.buf.{Buf, buf}
+import sysl.text.{from_utf8_unchecked, str_builder_with_capacity}
+
+// What a reply is. **Six of these are RESP3 only** and appear when a connection has sent `HELLO 3`.
+enum Kind
+    // `+OK` — a status line. `text()` has it without the `+`.
+    Status
+    // `-ERR …` — the server refused. `text()` has the message; this is a reply rather than a failure
+    // of this package, which is why it is a `Kind` and not an `Error`.
+    Failure
+    // `:1234` — an integer. `integer()`.
+    Integer
+    // `$5\r\nhello` — a bulk string, which may hold any bytes at all. `bytes()`.
+    Text
+    // `$-1` or `_` — no value. Distinct from an empty string, which is what makes `GET` answerable.
+    Nil
+    // `*3` — an array. `len()` and `at(i)`.
+    Array
+    // `,3.14` — RESP3. `number()`.
+    Double
+    // `#t` — RESP3. `boolean()`.
+    Boolean
+    // `%1` — RESP3, a map. The children alternate key, value, so `len()` is twice the pair count.
+    Map
+    // `~3` — RESP3, a set.
+    Set
+    // `>2` — RESP3, an out-of-band push: a pub/sub message, or an invalidation for client-side
+    // caching. **These arrive between replies to your own commands**, which is why a client that
+    // subscribes has to look at the kind rather than assuming.
+    Push
+    // `|1` — RESP3, an attribute attached to the reply that follows.
+    Attribute
+    // `(123…` — RESP3, an integer too large for 64 bits. `text()` has the digits.
+    BigNumber
+    // `=9\r\ntxt:…` — RESP3, a string with a three-byte format prefix.
+    Verbatim
+end Kind
+
+// Why a read could not be made.
+enum Error
+    // The bytes are not RESP. `why` is hiredis's own sentence — "Bad multi-bulk length",
+    // "Protocol error, got \"x\" as reply type byte" — which is worth logging, since a client and a
+    // server disagreeing about the protocol is not a transient fault.
+    Protocol(why: string)
+
+    // hiredis could not allocate. On a host this means the process is out of memory.
+    NoMemory
+
+    // The reply is deeper or larger than this reader was told to allow.
+    TooLarge
+end Error
+
+// One node of a reply.
+private[redis] struct Node
+    kind: Kind
+    // For `Integer` and `Boolean`.
+    number: i64
+    // For `Double`.
+    real_value: f64
+    // Where this node's bytes are in the reader's byte arena, for `Text`, `Status`, `Failure`,
+    // `BigNumber` and `Verbatim`.
+    at: usize
+    len: usize
+    // Where this node's children are in the reader's child list.
+    first_child: usize
+    child_count: usize
+end Node
+
+// A reply, or a part of one.
+//
+// **It borrows its reader**, and is valid until that reader's next `next()`. Copy anything you mean
+// to keep — `bytes()` and `text()` both view the arena.
+struct Reply
+    private of: *Reader
+    private index: usize
+
+    kind(self) -> Kind = self.of.nodes.at(self.index).kind
+
+    // The bytes of a `Text`, `Status`, `Failure`, `BigNumber` or `Verbatim`; empty for anything else.
+    bytes(self) -> []const u8
+        val n = self.of.nodes.at(self.index)
+
+        self.of.text.view()[n.at..<n.at + n.len]
+
+    // The same, as a string. **Redis strings are arbitrary bytes**, so this does not validate — use
+    // `bytes()` and `sysl.text.from_utf8` where the content is not known to be text.
+    text(self) -> string = from_utf8_unchecked(self.bytes())
+
+    // The value of an `Integer`, or 1/0 for a `Boolean`. Zero for anything else.
+    integer(self) -> i64 = self.of.nodes.at(self.index).number
+
+    boolean(self) -> bool = self.of.nodes.at(self.index).number != 0
+
+    // The value of a `Double`.
+    number(self) -> f64 = self.of.nodes.at(self.index).real_value
+
+    is_nil(self) -> bool = self.kind() == Kind.Nil
+
+    // Whether this is a `-ERR` from the server. **The reply is well-formed either way**, which is why
+    // this is a question rather than an `Err`.
+    is_failure(self) -> bool = self.kind() == Kind.Failure
+
+    // How many children an `Array`, `Map`, `Set`, `Push` or `Attribute` has. A map's is twice its
+    // pair count, since keys and values alternate.
+    len(self) -> usize = self.of.nodes.at(self.index).child_count
+
+    // The `i`th child. Traps past the end, as an index does everywhere.
+    at(self, i: usize) -> Reply
+        require i < self.len(), "there is no such element in this reply"
+
+        val n = self.of.nodes.at(self.index)
+
+        Reply(self.of, self.of.kids.at(n.first_child + i))
+    end at
+end Reply
+
+// A RESP reader. Feed it bytes; ask it for replies.
+struct Reader
+    private handle: *c.Reader
+
+    private[redis] nodes: Buf[Node]
+    private[redis] kids: Buf[usize]
+    private[redis] text: Buf[u8]
+
+    // Whether the arena holds a reply that has already been handed out, and so may be reused.
+    private spent: bool
+
+    // Take more bytes off the wire. They are copied, so the caller's buffer may be reused at once.
+    feed(*self, bytes: []const u8) -> Result[unit, Error]
+        if bytes.len == 0 then return Ok(())
+
+        if c.reader_feed(self.handle, as_ptr(bytes), bytes.len) != c.OK then return Err(NoMemory)
+
+        Ok(())
+    end feed
+
+    // The next whole reply, or `None` if more bytes are needed.
+    //
+    // **`None` is the ordinary answer on a socket** and is not a failure: a reply spanning two
+    // packets produces it once and then the reply. Only `Err` means the stream is unusable.
+    //
+    // Each call clears what the previous one returned, so a `Reply` must not outlive the call after
+    // the one that produced it.
+    next(*self) -> Result[Option[Reply], Error]
+        // **Only clear once the previous reply has been handed over.** hiredis keeps its own parse
+        // state between calls, and a container it has started holds our index in its `obj` field — so
+        // clearing on every call loses the parent of every element that arrives in a later packet.
+        // Written the other way first, and it cost an array that reported one child of two.
+        if self.spent
+            self.nodes.clear()
+            self.kids.clear()
+            self.text.clear()
+            self.spent = false
+
+        var got: *u8 = null
+
+        val handed: *u8 = ptr_cast(&*self)
+
+        write_privdata(self.handle, handed)
+
+        if c.reader_get_reply(self.handle, &got) != c.OK then return Err(Protocol(self.why()))
+
+        if usize(got) == 0 then return Ok(None)
+
+        self.spent = true
+
+        Ok(Some(Reply(self, usize(got) - 1)))
+    end next
+
+    // hiredis's own account of a protocol failure, out of the reader's `errstr`.
+    private why(*self) -> string
+        val p: *u8 = ptr_cast(usize(self.handle) + c.READER_ERRSTR)
+
+        var n: usize = 0
+
+        while n < 128 && p[n] != 0 do n += 1
+
+        from_utf8_unchecked(p[0..<n])
+    end why
+end Reader
+
+impl Drop for Reader
+    drop(self) = c.reader_free(self.handle)
+
+// **The table is module storage because hiredis keeps the pointer rather than copying the struct** —
+// `redisReaderCreateWithFunctions` assigns `r->fn = fn` and reads through it for the life of the
+// reader. A table built in this function would be a dangling pointer the moment it returned, and the
+// failure is silent: the reader parses, answers a reply, and every callback ran against freed stack.
+//
+// One table serves every reader, which is what hiredis's own `static defaultFunctions` is.
+private var functions: c.ReplyFunctions = c.ReplyFunctions(&on_string, &on_array, &on_integer,
+                                                           &on_double, &on_nil, &on_bool, &on_free)
+
+// A new reader.
+reader() -> Result[Reader, Error]
+    val handle = c.reader_create(&functions)
+
+    if usize(handle) == 0 then return Err(NoMemory)
+
+    Ok(Reader(handle, buf(), buf(), buf(), false))
+end reader
+
+// `redisReaderSetPrivdata` is a macro, so there is no symbol to call and the field is written here.
+// The offset is `offsetof`'s rather than a transcribed 208, so a hiredis release that reorders the
+// struct moves this with it.
+private write_privdata(handle: *c.Reader, value: *u8)
+    val slot: **u8 = ptr_cast(usize(handle) + c.READER_PRIVDATA)
+
+    *slot = value
+
+// -- the seven callbacks ----------------------------------------------------------------------------
+//
+// **A node's identity is its index plus one**, handed back to hiredis as a `void *`. Zero is how
+// hiredis says "nothing", so the offset is what keeps the first node distinguishable from a failure —
+// and no address of ours ever crosses into C, so nothing can dangle.
+
+private reader_of(task: *c.ReadTask) -> *Reader = ptr_cast(task.privdata)
+
+private kind_of(ty: i32) -> Kind =
+    if ty == c.REPLY_STRING then Kind.Text
+    elif ty == c.REPLY_ARRAY then Kind.Array
+    elif ty == c.REPLY_INTEGER then Kind.Integer
+    elif ty == c.REPLY_NIL then Kind.Nil
+    elif ty == c.REPLY_STATUS then Kind.Status
+    elif ty == c.REPLY_ERROR then Kind.Failure
+    elif ty == c.REPLY_DOUBLE then Kind.Double
+    elif ty == c.REPLY_BOOL then Kind.Boolean
+    elif ty == c.REPLY_MAP then Kind.Map
+    elif ty == c.REPLY_SET then Kind.Set
+    elif ty == c.REPLY_ATTR then Kind.Attribute
+    elif ty == c.REPLY_PUSH then Kind.Push
+    elif ty == c.REPLY_BIGNUM then Kind.BigNumber
+    else Kind.Verbatim
+
+private fresh(r: *Reader, kind: Kind) -> usize
+    r.nodes.push(Node(kind, 0, 0.0, 0, 0, 0, 0))
+
+    r.nodes.len() - 1
+
+// Hang a finished node off its parent, in the slot the parent reserved for it.
+//
+// **A container's slots are reserved when it is created, and a child is written to `first_child +
+// idx`** — rather than appended. Appending looks right and is wrong for anything nested: hiredis
+// finishes an inner container's elements before returning to the outer one, so the two containers'
+// children interleave in the order they are created. `*2 *2 :1 :2 *1 $1 x` appends as
+// `[inner, 1, 2, inner, x]`, where the outer array's two children are at 0 and 3.
+//
+// `task.idx` is the child's position in its parent, which is what that field is for.
+private attach(task: *c.ReadTask, r: *Reader, index: usize)
+    if usize(task.parent) == 0 then return
+
+    val parent = usize((*task.parent).obj) - 1
+
+    val p = r.nodes.at(parent)
+
+    val slot = p.first_child + usize(task.idx)
+
+    if slot < r.kids.len() then r.kids.set(slot, index)
+
+private on_string(task: *c.ReadTask, str: *u8, len: usize) -> *u8
+    var r = reader_of(task)
+
+    val index = fresh(r, kind_of(task.ty))
+
+    var n = r.nodes.at(index)
+
+    n.at = r.text.len()
+    n.len = len
+
+    r.nodes.set(index, n)
+
+    if len > 0 then r.text.extend(str[0..<len])
+
+    attach(task, r, index)
+
+    ptr_cast(index + 1)
+end on_string
+
+private on_array(task: *c.ReadTask, count: usize) -> *u8
+    var r = reader_of(task)
+
+    val index = fresh(r, kind_of(task.ty))
+
+    // Reserve the run before any child is created, so each child can be written to its own slot. The
+    // placeholders are only ever read through `at`, which is bounded by `child_count`, and a reply is
+    // handed over only once hiredis says it is whole — so an abandoned container's slots are cleared
+    // rather than seen.
+    var n = r.nodes.at(index)
+
+    n.first_child = r.kids.len()
+    n.child_count = count
+
+    r.nodes.set(index, n)
+
+    for i in 0..<count do r.kids.push(0)
+
+    attach(task, r, index)
+
+    ptr_cast(index + 1)
+end on_array
+
+private on_integer(task: *c.ReadTask, value: i64) -> *u8
+    var r = reader_of(task)
+
+    val index = fresh(r, Kind.Integer)
+
+    var n = r.nodes.at(index)
+    n.number = value
+    r.nodes.set(index, n)
+
+    attach(task, r, index)
+
+    ptr_cast(index + 1)
+end on_integer
+
+private on_double(task: *c.ReadTask, value: f64, str: *u8, len: usize) -> *u8
+    var r = reader_of(task)
+
+    val index = fresh(r, Kind.Double)
+
+    var n = r.nodes.at(index)
+    n.real_value = value
+    n.at = r.text.len()
+    n.len = len
+    r.nodes.set(index, n)
+
+    if len > 0 then r.text.extend(str[0..<len])
+
+    attach(task, r, index)
+
+    ptr_cast(index + 1)
+end on_double
+
+// **The task's type is NOT `REDIS_REPLY_NIL` here**, and that is the trap this callback exists to
+// avoid. hiredis sets the task type when it reads the type byte — `$` is a string, `*` is an array —
+// and only discovers the value is absent on reading the length `-1`. So a `$-1` arrives here with the
+// task still saying STRING, and a binding taking the kind from the task would report every nil as an
+// empty string. Which callback ran is the answer; the task type is not.
+private on_nil(task: *c.ReadTask) -> *u8
+    var r = reader_of(task)
+
+    val index = fresh(r, Kind.Nil)
+
+    attach(task, r, index)
+
+    ptr_cast(index + 1)
+end on_nil
+
+private on_bool(task: *c.ReadTask, value: i32) -> *u8
+    var r = reader_of(task)
+
+    val index = fresh(r, Kind.Boolean)
+
+    var n = r.nodes.at(index)
+    n.number = if value != 0 then 1 else 0
+    r.nodes.set(index, n)
+
+    attach(task, r, index)
+
+    ptr_cast(index + 1)
+end on_bool
+
+// **Nothing to do, and that is the point.** hiredis calls this to release a reply it is abandoning;
+// the arena owns every node and is cleared by the next `next()`, so there is no allocation here to
+// give back.
+private on_free(obj: *u8)
+    ()
+
+// -- writing commands -------------------------------------------------------------------------------
+//
+// **Not hiredis's.** `redisFormatCommand` lives in `hiredis.c`, which this package does not link, and
+// it takes a printf-style format string — which is a source of injection in every language that has
+// one. A RESP command is an array of bulk strings and is four lines to write, so it is written here
+// and every argument is length-prefixed rather than escaped.
+
+// The wire form of a command: `SET key value` becomes `*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n`.
+//
+// **Every argument crosses as a counted string**, so a value containing `\r\n`, a quote or a NUL is
+// sent exactly and cannot be read as a second command. There is nothing to escape and no format
+// string to get wrong.
+command(parts: []const []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    push_prefix(&out, u8('*'), parts.len)
+
+    for p in parts
+        push_prefix(&out, u8('$'), p.len)
+        out.extend(p)
+        out.extend(crlf())
+
+    out
+end command
+
+// The same for a command whose arguments are all text, which is most of them.
+command_of(parts: []const string) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    push_prefix(&out, u8('*'), parts.len)
+
+    for p in parts
+        push_prefix(&out, u8('$'), p.bytes.len)
+        out.extend(p.bytes)
+        out.extend(crlf())
+
+    out
+end command_of
+
+private crlf() -> []const u8 = [13, 10]
+
+private push_prefix(out: *Buf[u8], marker: u8, n: usize)
+    out.push(marker)
+
+    var b = str_builder_with_capacity(20)
+    b.push_int(long(n))
+
+    out.extend(b.finish().bytes)
+    out.extend(crlf())

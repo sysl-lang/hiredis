@@ -1,0 +1,122 @@
+// hiredis's RESP reader as C declares it — and nothing else of hiredis.
+//
+// **Only the reader tier is bound, and that is the design rather than a first instalment.** hiredis
+// splits parsing from transport: `redisReader` is fed bytes and answers replies, and it never opens,
+// reads or writes a socket. So the wire stays the program's — a plain TCP socket, a TLS `Stream` from
+// `sh.sysl.openssl`, a `libuv` read callback — and this package has no opinion about which. That is
+// the same shape openssl's memory BIOs give, and it is why `redisContext`, `redisConnect` and the
+// blocking `redisCommand` are deliberately absent.
+//
+// **Nothing is vendored.** hiredis is a system library here, asked for through `pkg-config`. Vendoring
+// it was tried and rejected: `read.c` and `alloc.c` do build against newlib, but `sds.c` does not
+// (`SSIZE_MAX` undeclared), so a vendored copy would have to be *patched* to reach the embedded
+// targets that are the only reason to vendor at all — and a patched copy is harder to keep current
+// than an unpatched one. hiredis has had a CVE in this very reader (CVE-2021-32765, the multi-bulk
+// path), which is what a stale copy costs.
+//
+// Nothing here is meant to be called by a program: a reply is a `void *` this package's own callbacks
+// produce, an error is a flag inside a struct, and a task's parentage is a pointer chain. The module
+// above turns those into `Reply` values in an arena and into a `Result`.
+
+module sh.sysl.redis.c
+
+// `offsetof` is stddef's, and `read.h` does not pull it in.
+@include("stddef.h")
+@include("hiredis/read.h")
+
+// ## The reader
+//
+// **Declared opaque although `read.h` publishes its fields**, because the only one this binding needs
+// is `privdata` and the only setter for it is a macro. Reaching it by `offsetof` follows a
+// Monocypher-style reordering of the struct rather than being broken by one, which a transcribed
+// layout would not.
+opaque struct Reader
+
+extern "redisReaderCreateWithFunctions" reader_create(fn: *ReplyFunctions) -> *Reader
+
+extern "redisReaderFree" reader_free(r: *Reader)
+
+// Copies the bytes in, so the caller's buffer may be reused immediately. Answers `REDIS_OK` or
+// `REDIS_ERR`; the only failure is running out of memory.
+extern "redisReaderFeed" reader_feed(r: *Reader, buf: *u8, len: usize) -> i32
+
+// **Answers `REDIS_OK` with a null reply when more input is needed**, which is the ordinary case on a
+// socket and is not an error. `REDIS_ERR` means the bytes are not RESP.
+extern "redisReaderGetReply" reader_get_reply(r: *Reader, reply: **u8) -> i32
+
+// ## What the reader builds, and why this package supplies it
+//
+// **`redisReply` is not bound, and there is no `freeReplyObject` here.** hiredis's own reply type is
+// the *default* implementation of the seven callbacks below — `redisReaderCreate()` is one line in
+// `hiredis.c` passing a static table of them — and it is the only thing in hiredis that mallocs a
+// tree the caller must free.
+//
+// Supplying our own removes that question rather than answering it. The card this package came from
+// proposed either adopting the pointer behind a `drop` or redirecting hiredis's allocator; the second
+// turns out to be **process-global** (`hiredisSetAllocators` takes no opaque and writes an `extern`
+// struct), so it could not be scoped to one reader. The documented extension point is better than
+// both: the replies land in an arena the sysl side owns, `free_object` has nothing to do, and
+// `hiredis.c` is not even linked.
+struct ReplyFunctions
+    create_string:  *extern(*ReadTask, *u8, usize) -> *u8
+    create_array:   *extern(*ReadTask, usize) -> *u8
+    create_integer: *extern(*ReadTask, i64) -> *u8
+    create_double:  *extern(*ReadTask, f64, *u8, usize) -> *u8
+    create_nil:     *extern(*ReadTask) -> *u8
+    create_bool:    *extern(*ReadTask, i32) -> *u8
+    free_object:    *extern(*u8) -> unit
+end ReplyFunctions
+
+// One node of the parse in progress, handed to every callback.
+//
+// **`obj` on the parent is how a child finds where it belongs**, and it holds whatever the parent's
+// callback returned — so this package puts an index there rather than an address, and never allocates
+// a node C could dangle a pointer to.
+struct ReadTask
+    ty: i32
+    elements: i64
+    idx: i32
+    obj: *u8
+    parent: *ReadTask
+    privdata: *u8
+end ReadTask
+
+// The reply types, read rather than transcribed. **Nine of the fifteen are RESP3**, which the reader
+// supports in full — so binding this tier gets pub/sub push messages and client-side caching for free
+// rather than needing a second pass.
+c const
+    REPLY_STRING:  i32 = "REDIS_REPLY_STRING"
+    REPLY_ARRAY:   i32 = "REDIS_REPLY_ARRAY"
+    REPLY_INTEGER: i32 = "REDIS_REPLY_INTEGER"
+    REPLY_NIL:     i32 = "REDIS_REPLY_NIL"
+    REPLY_STATUS:  i32 = "REDIS_REPLY_STATUS"
+    REPLY_ERROR:   i32 = "REDIS_REPLY_ERROR"
+    REPLY_DOUBLE:  i32 = "REDIS_REPLY_DOUBLE"
+    REPLY_BOOL:    i32 = "REDIS_REPLY_BOOL"
+    REPLY_MAP:     i32 = "REDIS_REPLY_MAP"
+    REPLY_SET:     i32 = "REDIS_REPLY_SET"
+    REPLY_ATTR:    i32 = "REDIS_REPLY_ATTR"
+    REPLY_PUSH:    i32 = "REDIS_REPLY_PUSH"
+    REPLY_BIGNUM:  i32 = "REDIS_REPLY_BIGNUM"
+    REPLY_VERB:    i32 = "REDIS_REPLY_VERB"
+
+c const
+    OK:  i32 = "REDIS_OK"
+    ERR: i32 = "REDIS_ERR"
+
+// **`privdata` has only a macro to set it**, so the module above writes the field directly at this
+// offset. `errstr` likewise is reached by `redisReaderGetError`, which is also a macro.
+c const
+    READER_PRIVDATA: usize = "offsetof(redisReader, privdata)"
+    READER_ERRSTR:   usize = "offsetof(redisReader, errstr)"
+    READER_ERR:      usize = "offsetof(redisReader, err)"
+
+// Asserted against sysl's own in the tests beside this file, so a hiredis release that reordered a
+// field fails a test rather than corrupting a parse.
+c const
+    READ_TASK_SIZE: usize = "sizeof(redisReadTask)"
+    FUNCTIONS_SIZE: usize = "sizeof(redisReplyObjectFunctions)"
+    READER_SIZE:    usize = "sizeof(redisReader)"
+    TASK_OBJ:       usize = "offsetof(redisReadTask, obj)"
+    TASK_PARENT:    usize = "offsetof(redisReadTask, parent)"
+    TASK_PRIVDATA:  usize = "offsetof(redisReadTask, privdata)"
