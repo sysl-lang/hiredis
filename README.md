@@ -4,7 +4,7 @@
 
 ```
 dependencies {
-  redis { git = "github.com/sysl-lang/hiredis", version = "0.1.0" }
+  redis { git = "github.com/sysl-lang/hiredis", version = "0.1.1" }
 }
 ```
 
@@ -158,3 +158,30 @@ it. Built as a local, the reader parses happily against freed stack.
 `redisContext` and the blocking API, on purpose. The async adapters, which belong with whichever event
 loop a program chose. `redisReaderSetMaxBuf` and `maxelements`, which are worth exposing for a client
 reading from somewhere untrusted. Nothing has asked for any of them.
+
+## Checking the reader is released
+
+A `redisReader` is small -- about 740 bytes -- and nothing in the suite notices one being leaked,
+because the parsing is correct either way. What notices is the resident set over a loop:
+
+```sysl
+for i in 0..<50000
+    var r = reader()?
+
+    r.feed("+OK\r\n".bytes)?
+
+    if r.next()?.is_none() then print("bad")
+```
+
+```
+/usr/bin/time -l ./probe
+```
+
+**1.9 MB, flat against the same program at a thousand iterations.** Before `reader` returned a
+`&Reader` it reached **38 MB**, which is the same program leaking one reader per iteration.
+
+That is why the constructor hands back a box. A destructor runs when a box's strong count reaches
+zero and for nothing else, so a `Drop` on a type nobody boxes is never called -- and a type
+annotation at the call site does not fix it, because reading a value into a `&Reader` binding boxes
+a *copy*.
+

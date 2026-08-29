@@ -336,3 +336,26 @@ commands_take_bytes()
 
     same(wire.view()[wire.len() - 7..], [0, 13, 10, 255, 65, 13, 10])
 end commands_take_bytes
+
+// A reader works through the box its constructor now returns it in.
+//
+// **What this does NOT prove is that `redisReaderFree` runs**, and it is worth saying so out loud. A
+// `Drop` fires when a *box's* count reaches zero and for nothing else, so a constructor handing back
+// a plain struct value leaks its `redisReader` and every test here stays green — the parsing is
+// still correct. A type annotation does not pin it either: reading a value into a `&Reader` binding
+// boxes a copy, so `val r: &Reader = reader()?` compiles whichever way the constructor is declared.
+// Checked, rather than assumed.
+//
+// **The check that does see it is a measurement**, and `README.md § Checking the reader is released`
+// has the command.
+@test("a reader works through the box its constructor returns")
+a_reader_works_through_its_box()
+    var r: &Reader = reader().unwrap()
+
+    r.feed("*2\r\n$3\r\nfoo\r\n:7\r\n".bytes).unwrap()
+
+    val reply = r.next().unwrap().unwrap()
+
+    assert_eq(reply.len(), 2, "the array arrived")
+    same(reply.at(0).bytes(), "foo".bytes, "the first element")
+    assert_eq(reply.at(1).integer(), 7, "the second")

@@ -228,7 +228,7 @@ private var functions: c.ReplyFunctions = c.ReplyFunctions(&on_string, &on_array
                                                            &on_double, &on_nil, &on_bool, &on_free)
 
 // A new reader.
-reader() -> Result[Reader, Error]
+reader() -> Result[&Reader, Error]
     val handle = c.reader_create(&functions)
 
     if usize(handle) == 0 then return Err(NoMemory)
