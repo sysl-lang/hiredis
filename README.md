@@ -2,6 +2,8 @@
 
 **Redis for sysl — the RESP reader, bound so that the wire stays the program's.**
 
+*An independent sysl package for Redis. It is not affiliated with or endorsed by Redis's authors or trademark holders.*
+
 ```
 dependencies {
   redis { git = "github.com/sysl-lang/hiredis", version = "0.1.1" }
