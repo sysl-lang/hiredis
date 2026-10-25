@@ -33,6 +33,7 @@
 module sh.sysl.redis
 
 import sh.sysl.redis.c
+import sysl.raw.ptr_cast
 import sysl.slices.as_ptr
 import sysl.buf.{Buf, buf}
 import sysl.text.{from_utf8_unchecked, str_builder_with_capacity}

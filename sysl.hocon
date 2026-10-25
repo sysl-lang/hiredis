@@ -1,10 +1,10 @@
 // Redis for sysl — the RESP reader, bound so that the wire stays the program's.
 //
 //     dependencies {
-//       redis { git = "github.com/sysl-lang/hiredis", version = "0.1.1" }
+//       redis { git = "github.com/sysl-lang/hiredis", version = "0.1.2" }
 //     }
 //
-// The coordinate is identity rather than a URL, and the version is the tag `v0.1.1` here. The module
+// The coordinate is identity rather than a URL, and the version is the tag `v0.1.2` here. The module
 // is `sh.sysl.redis` rather than `sh.sysl.hiredis`: hiredis is what it is bound over, Redis is what a
 // program is talking to.
 //
@@ -24,11 +24,11 @@
 
 package {
   name    = "redis"
-  version = "0.1.1"
+  version = "0.1.2"
 
   // The compiler this was written against and the only one it is known to build with. Lower it when
   // somebody builds this with an older one — a floor is meant to be a fact rather than a guess.
-  sysl = "0.0.90"
+  sysl = "0.6.0"
 }
 
 // **`heap`, because a reply is a tree and its size is not known until it has been read.** The parse
