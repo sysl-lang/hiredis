@@ -111,11 +111,11 @@ struct Reply
     private of: *Reader
     private index: usize
 
-    kind(self) -> Kind = self.of.nodes.at(self.index).kind
+    kind(self) -> Kind = self.of.nodes[self.index].kind
 
     // The bytes of a `Text`, `Status`, `Failure`, `BigNumber` or `Verbatim`; empty for anything else.
     bytes(self) -> []const u8
-        val n = self.of.nodes.at(self.index)
+        val n = self.of.nodes[self.index]
 
         self.of.text.view()[n.at..<n.at + n.len]
 
@@ -124,12 +124,12 @@ struct Reply
     text(self) -> string = from_utf8_unchecked(self.bytes())
 
     // The value of an `Integer`, or 1/0 for a `Boolean`. Zero for anything else.
-    integer(self) -> i64 = self.of.nodes.at(self.index).number
+    integer(self) -> i64 = self.of.nodes[self.index].number
 
-    boolean(self) -> bool = self.of.nodes.at(self.index).number != 0
+    boolean(self) -> bool = self.of.nodes[self.index].number != 0
 
     // The value of a `Double`.
-    number(self) -> f64 = self.of.nodes.at(self.index).real_value
+    number(self) -> f64 = self.of.nodes[self.index].real_value
 
     is_nil(self) -> bool = self.kind() == Kind.Nil
 
@@ -139,15 +139,15 @@ struct Reply
 
     // How many children an `Array`, `Map`, `Set`, `Push` or `Attribute` has. A map's is twice its
     // pair count, since keys and values alternate.
-    len(self) -> usize = self.of.nodes.at(self.index).child_count
+    len(self) -> usize = self.of.nodes[self.index].child_count
 
     // The `i`th child. Traps past the end, as an index does everywhere.
     at(self, i: usize) -> Reply
         require i < self.len(), "there is no such element in this reply"
 
-        val n = self.of.nodes.at(self.index)
+        val n = self.of.nodes[self.index]
 
-        Reply(self.of, self.of.kids.at(n.first_child + i))
+        Reply(self.of, self.of.kids[n.first_child + i])
     end at
 end Reply
 
@@ -288,23 +288,23 @@ private attach(task: *c.ReadTask, r: *Reader, index: usize)
 
     val parent = usize((*task.parent).obj) - 1
 
-    val p = r.nodes.at(parent)
+    val p = r.nodes[parent]
 
     val slot = p.first_child + usize(task.idx)
 
-    if slot < r.kids.len() then r.kids.set(slot, index)
+    if slot < r.kids.len() then r.kids[slot] = index
 
 private on_string(task: *c.ReadTask, str: *u8, len: usize) -> *u8
     var r = reader_of(task)
 
     val index = fresh(r, kind_of(task.ty))
 
-    var n = r.nodes.at(index)
+    var n = r.nodes[index]
 
     n.at = r.text.len()
     n.len = len
 
-    r.nodes.set(index, n)
+    r.nodes[index] = n
 
     if len > 0 then r.text.extend(str[0..<len])
 
@@ -322,12 +322,12 @@ private on_array(task: *c.ReadTask, count: usize) -> *u8
     // placeholders are only ever read through `at`, which is bounded by `child_count`, and a reply is
     // handed over only once hiredis says it is whole — so an abandoned container's slots are cleared
     // rather than seen.
-    var n = r.nodes.at(index)
+    var n = r.nodes[index]
 
     n.first_child = r.kids.len()
     n.child_count = count
 
-    r.nodes.set(index, n)
+    r.nodes[index] = n
 
     for i in 0..<count do r.kids.push(0)
 
@@ -341,9 +341,9 @@ private on_integer(task: *c.ReadTask, value: i64) -> *u8
 
     val index = fresh(r, Kind.Integer)
 
-    var n = r.nodes.at(index)
+    var n = r.nodes[index]
     n.number = value
-    r.nodes.set(index, n)
+    r.nodes[index] = n
 
     attach(task, r, index)
 
@@ -355,11 +355,11 @@ private on_double(task: *c.ReadTask, value: f64, str: *u8, len: usize) -> *u8
 
     val index = fresh(r, Kind.Double)
 
-    var n = r.nodes.at(index)
+    var n = r.nodes[index]
     n.real_value = value
     n.at = r.text.len()
     n.len = len
-    r.nodes.set(index, n)
+    r.nodes[index] = n
 
     if len > 0 then r.text.extend(str[0..<len])
 
@@ -388,9 +388,9 @@ private on_bool(task: *c.ReadTask, value: i32) -> *u8
 
     val index = fresh(r, Kind.Boolean)
 
-    var n = r.nodes.at(index)
+    var n = r.nodes[index]
     n.number = if value != 0 then 1 else 0
-    r.nodes.set(index, n)
+    r.nodes[index] = n
 
     attach(task, r, index)
 

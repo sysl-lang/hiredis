@@ -24,11 +24,11 @@
 
 package {
   name    = "redis"
-  version = "0.1.2"
+  version = "0.1.3"
 
   // The compiler this was written against and the only one it is known to build with. Lower it when
   // somebody builds this with an older one — a floor is meant to be a fact rather than a guess.
-  sysl = "0.6.0"
+  sysl = "0.9.0"
 }
 
 // **`heap`, because a reply is a tree and its size is not known until it has been read.** The parse

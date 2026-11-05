@@ -6,7 +6,7 @@
 
 ```
 dependencies {
-  redis { git = "github.com/sysl-lang/hiredis", version = "0.1.1" }
+  redis { git = "github.com/sysl-lang/hiredis", version = "0.1.3" }
 }
 ```
 
