@@ -38,7 +38,7 @@ extern "redisReaderFree" reader_free(r: *Reader)
 
 // Copies the bytes in, so the caller's buffer may be reused immediately. Answers `REDIS_OK` or
 // `REDIS_ERR`; the only failure is running out of memory.
-extern "redisReaderFeed" reader_feed(r: *Reader, buf: *u8, len: usize) -> i32
+extern "redisReaderFeed" reader_feed(r: *Reader, buf: *const u8, len: usize) -> i32
 
 // **Answers `REDIS_OK` with a null reply when more input is needed**, which is the ordinary case on a
 // socket and is not an error. `REDIS_ERR` means the bytes are not RESP.
@@ -58,12 +58,12 @@ extern "redisReaderGetReply" reader_get_reply(r: *Reader, reply: **u8) -> i32
 // both: the replies land in an arena the sysl side owns, `free_object` has nothing to do, and
 // `hiredis.c` is not even linked.
 struct ReplyFunctions
-    create_string:  *extern(*ReadTask, *u8, usize) -> *u8
-    create_array:   *extern(*ReadTask, usize) -> *u8
-    create_integer: *extern(*ReadTask, i64) -> *u8
-    create_double:  *extern(*ReadTask, f64, *u8, usize) -> *u8
-    create_nil:     *extern(*ReadTask) -> *u8
-    create_bool:    *extern(*ReadTask, i32) -> *u8
+    create_string:  *extern(*const ReadTask, *u8, usize) -> *u8
+    create_array:   *extern(*const ReadTask, usize) -> *u8
+    create_integer: *extern(*const ReadTask, i64) -> *u8
+    create_double:  *extern(*const ReadTask, f64, *u8, usize) -> *u8
+    create_nil:     *extern(*const ReadTask) -> *u8
+    create_bool:    *extern(*const ReadTask, i32) -> *u8
     free_object:    *extern(*u8) -> unit
 end ReplyFunctions
 

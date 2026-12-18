@@ -251,7 +251,7 @@ private write_privdata(handle: *c.Reader, value: *u8)
 // hiredis says "nothing", so the offset is what keeps the first node distinguishable from a failure —
 // and no address of ours ever crosses into C, so nothing can dangle.
 
-private reader_of(task: *c.ReadTask) -> *Reader = ptr_cast(task.privdata)
+private reader_of(task: *const c.ReadTask) -> *Reader = ptr_cast(task.privdata)
 
 private kind_of(ty: i32) -> Kind =
     if ty == c.REPLY_STRING then Kind.Text
@@ -283,7 +283,7 @@ private fresh(r: *Reader, kind: Kind) -> usize
 // `[inner, 1, 2, inner, x]`, where the outer array's two children are at 0 and 3.
 //
 // `task.idx` is the child's position in its parent, which is what that field is for.
-private attach(task: *c.ReadTask, r: *Reader, index: usize)
+private attach(task: *const c.ReadTask, r: *Reader, index: usize)
     if usize(task.parent) == 0 then return
 
     val parent = usize((*task.parent).obj) - 1
@@ -294,7 +294,7 @@ private attach(task: *c.ReadTask, r: *Reader, index: usize)
 
     if slot < r.kids.len() then r.kids[slot] = index
 
-private on_string(task: *c.ReadTask, str: *u8, len: usize) -> *u8
+private on_string(task: *const c.ReadTask, str: *u8, len: usize) -> *u8
     var r = reader_of(task)
 
     val index = fresh(r, kind_of(task.ty))
@@ -313,7 +313,7 @@ private on_string(task: *c.ReadTask, str: *u8, len: usize) -> *u8
     ptr_cast(index + 1)
 end on_string
 
-private on_array(task: *c.ReadTask, count: usize) -> *u8
+private on_array(task: *const c.ReadTask, count: usize) -> *u8
     var r = reader_of(task)
 
     val index = fresh(r, kind_of(task.ty))
@@ -336,7 +336,7 @@ private on_array(task: *c.ReadTask, count: usize) -> *u8
     ptr_cast(index + 1)
 end on_array
 
-private on_integer(task: *c.ReadTask, value: i64) -> *u8
+private on_integer(task: *const c.ReadTask, value: i64) -> *u8
     var r = reader_of(task)
 
     val index = fresh(r, Kind.Integer)
@@ -350,7 +350,7 @@ private on_integer(task: *c.ReadTask, value: i64) -> *u8
     ptr_cast(index + 1)
 end on_integer
 
-private on_double(task: *c.ReadTask, value: f64, str: *u8, len: usize) -> *u8
+private on_double(task: *const c.ReadTask, value: f64, str: *u8, len: usize) -> *u8
     var r = reader_of(task)
 
     val index = fresh(r, Kind.Double)
@@ -373,7 +373,7 @@ end on_double
 // and only discovers the value is absent on reading the length `-1`. So a `$-1` arrives here with the
 // task still saying STRING, and a binding taking the kind from the task would report every nil as an
 // empty string. Which callback ran is the answer; the task type is not.
-private on_nil(task: *c.ReadTask) -> *u8
+private on_nil(task: *const c.ReadTask) -> *u8
     var r = reader_of(task)
 
     val index = fresh(r, Kind.Nil)
@@ -383,7 +383,7 @@ private on_nil(task: *c.ReadTask) -> *u8
     ptr_cast(index + 1)
 end on_nil
 
-private on_bool(task: *c.ReadTask, value: i32) -> *u8
+private on_bool(task: *const c.ReadTask, value: i32) -> *u8
     var r = reader_of(task)
 
     val index = fresh(r, Kind.Boolean)
